@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spartan Sector — Master Chief vs. Xenomorphs</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    body {
+      background: #070b14;
+      color: #fff;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      overflow: hidden;
+    }
+    #game-wrap {
+      position: relative;
+      border: 3px solid #22c55e;
+      border-radius: 10px;
+      box-shadow: 0 0 30px rgba(34, 197, 94, 0.35);
+      overflow: hidden;
+    }
+    canvas { display: block; background: #0b1324; }
+    #controls-bar {
+      margin-top: 12px;
+      font-size: 14px;
+      color: #cbd5e1;
+      background: #111827;
+      padding: 8px 18px;
+      border-radius: 8px;
+      border: 1px solid #334155;
+    }
+    .pill {
+      background: #1e293b;
+      color: #38bdf8;
+      border: 1px solid #475569;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-weight: 700;
+    }
+  </style>
+</head>
+<body>
+
+  <div id="game-wrap">
+    <canvas id="game" width="900" height="500"></canvas>
+  </div>
+  <div id="controls-bar">
+    <span class="pill">A / D</span> or <span class="pill">◀ / ▶</span> Move &nbsp;|&nbsp;
+    <span class="pill">W</span> / <span class="pill">SPACE</span> Jump &nbsp;|&nbsp;
+    <span class="pill">J</span> or <span class="pill">F</span> Hold to Spray Glock 18C &nbsp;|&nbsp;
+    <span class="pill">R</span> Restart
+  </div>
+
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+
+    // ==========================================
+    // 1. PROCEDURAL WEB AUDIO (GUNSHOTS & SFX)
+    // ==========================================
+    class SoundFX {
+      constructor() { this.ctx = null; }
+      init() {
+        if (!this.ctx) this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+        if (this.ctx.state === 'suspended') this.ctx.resume();
+      }
+      playGlockSwitch() {
+        if (!this.ctx) return;
+        const now = this.ctx.currentTime;
+        const dur = 0.065;
+        const bufSize = Math.floor(this.ctx.sampleRate * dur);
+        const buf = this.ctx.createBuffer(1, bufSize, this.ctx.sampleRate);
+        const data = buf.getChannelData(0);
+        for (let i = 0; i < bufSize; i++) data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufSize * 0.22));
+        const noise = this.ctx.createBufferSource();
+        noise.buffer = buf;
+
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'bandpass';
+        filter.frequency.setValueAtTime(1400, now);
+
+        const gain = this.ctx.createGain();
+        gain.gain.setValueAtTime(0.32, now);
+        gain.gain.exponentialRampToValueAtTime(0.01, now + dur);
+
+        noise.connect(filter); filter.connect(gain); gain.connect(this.ctx.destination);
+        noise.start(now);
+      }
+      playTone(freq, dur = 0.14, type = 'square', vol = 0.16) {
+        if (!this.ctx) return;
+        const now = this.ctx.currentTime;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, now);
+        gain.gain.setValueAtTime(vol, now);
+        gain.gain.exponentialRampToValueAtTime(0.01, now + dur);
+        osc.connect(gain); gain.connect(this.ctx.destination);
+        osc.start(now); osc.stop(now + dur);
+      }
+    }
+    const sfx = new SoundFX();
+
+    // ==========================================
+    // 2. GAME STATE & LEVEL DESIGN
+    // ==========================================
+    const GRAVITY = 0.62;
+    const LEVEL_WIDTH = 4400;
+    const CATCHPHRASES = [
+      "DEAD BOY!",
+      "A SO IT GO!",
+      "DUNCE XENO!",
+      "SLEEP TIGHT YUTE!",
+      "LOCK OFF DI PLACE!",
+      "ONE DROP!"
+    ];
+
+    let keys = {};
+    let cameraX = 0;
+    let score = 0;
+    let coins = 0;
+    let gameState = 'play'; // 'play', 'win', 'dead'
+
+    const chief = {
+      x: 80, y: 300, w: 34, h: 48,
+      vx: 0, vy: 0,
+      speed: 5.0,
+      jumpPower: -13.2,
+      onGround: false,
+      facing: 1,
+      hasShield: false,
+      hasGlock: false,
+      ammo: 0,
+      fireTimer: 0,
+      invuln: 0
+    };
+
+    let platforms = [];
+    let qBlocks = [];
+    let powerups = [];
+    let enemies = [];
+    let bullets = [];
+    let particles = [];
+    let popups = [];
+    let goalFlag = { x: 4180, y: 140, w: 16, h: 280 };
+
+    function buildLevel() {
+      platforms = [
+        // Main ground segments (with pits!)
+        { x: 0,    y: 420, w: 1150, h: 80, type: 'ground' },
+        { x: 1270, y: 420, w: 1050, h: 80, type: 'ground' },
+        { x: 2450, y: 420, w: 950,  h: 80, type: 'ground' },
+        { x: 3520, y: 420, w: 900,  h: 80, type: 'ground' },
+
+        // UNSC Cargo Crates / Pipes
+        { x: 420,  y: 355, w: 55, h: 65, type: 'pipe' },
+        { x: 760,  y: 325, w: 55, h: 95, type: 'pipe' },
+        { x: 1620, y: 340, w: 60, h: 80, type: 'pipe' },
+        { x: 2850, y: 320, w: 60, h: 100, type: 'pipe' },
+
+        // Floating Platforms
+        { x: 260,  y: 295, w: 120, h: 24, type: 'metal' },
+        { x: 560,  y: 255, w: 140, h: 24, type: 'metal' },
+        { x: 960,  y: 280, w: 130, h: 24, type: 'metal' },
+        { x: 1400, y: 290, w: 150, h: 24, type: 'metal' },
+        { x: 1850, y: 250, w: 180, h: 24, type: 'metal' },
+        { x: 2150, y: 210, w: 140, h: 24, type: 'metal' },
+        { x: 2600, y: 280, w: 150, h: 24, type: 'metal' },
+        { x: 3080, y: 255, w: 180, h: 24, type: 'metal' },
+        { x: 3680, y: 300, w: 140, h: 24, type: 'metal' }
+      ];
+
+      // ?-Blocks (hit from underneath for Glock 18C Switch, Overshield, or Credits!)
+      qBlocks = [
+        { x: 305,  y: 205, w: 34, h: 34, used: false, loot: 'glock' },
+        { x: 615,  y: 165, w: 34, h: 34, used: false, loot: 'shield' },
+        { x: 1010, y: 190, w: 34, h: 34, used: false, loot: 'coin' },
+        { x: 1460, y: 200, w: 34, h: 34, used: false, loot: 'glock' },
+        { x: 1920, y: 155, w: 34, h: 34, used: false, loot: 'shield' },
+        { x: 2200, y: 120, w: 34, h: 34, used: false, loot: 'glock' },
+        { x: 2660, y: 190, w: 34, h: 34, used: false, loot: 'coin' },
+        { x: 3150, y: 165, w: 34, h: 34, used: false, loot: 'glock' }
+      ];
+
+      // Xenomorph Patrols
+      enemies = [
+        { x: 520,  y: 376, w: 38, h: 44, vx: -1.6, minX: 480,  maxX: 740,  alive: true },
+        { x: 920,  y: 376, w: 38, h: 44, vx: -1.8, minX: 830,  maxX: 1120, alive: true },
+        { x: 1480, y: 376, w: 38, h: 44, vx: -2.0, minX: 1300, maxX: 1600, alive: true },
+        { x: 1920, y: 206, w: 38, h: 44, vx: 1.5,  minX: 1850, maxX: 2000, alive: true },
+        { x: 2050, y: 376, w: 38, h: 44, vx: -2.2, minX: 1700, maxX: 2290, alive: true },
+        { x: 2680, y: 376, w: 38, h: 44, vx: -2.1, minX: 2470, maxX: 2830, alive: true },
+        { x: 3150, y: 211, w: 38, h: 44, vx: 1.7,  minX: 3080, maxX: 3230, alive: true },
+        { x: 3200, y: 376, w: 38, h: 44, vx: -2.4, minX: 2930, maxX: 3370, alive: true },
+        { x: 3850, y: 376, w: 38, h: 44, vx: -2.6, minX: 3550, maxX: 4080, alive: true }
+      ];
+
+      powerups = [];
+      bullets = [];
+      particles = [];
+      popups = [];
+    }
+
+    function resetGame() {
+      chief.x = 80; chief.y = 300;
+      chief.vx = 0; chief.vy = 0;
+      chief.hasShield = false;
+      chief.hasGlock = false;
+      chief.ammo = 0;
+      chief.invuln = 0;
+      cameraX = 0;
+      score = 0;
+      coins = 0;
+      gameState = 'play';
+      buildLevel();
+    }
+
+    buildLevel();
+
+    // ==========================================
+    // 3. POPUPS & PARTICLE EFFECTS
+    // ==========================================
+    function spawnPopup(text, x, y, color = '#facc15', big = false) {
+      popups.push({ text, x, y, vy: -1.6, life: 75, color, big });
+    }
+
+    function spawnBlood(x, y, color = '#a3e635', count = 14) {
+      for (let i = 0; i < count; i++) {
+        particles.push({
+          x, y,
+          vx: (Math.random() - 0.5) * 8,
+          vy: (Math.random() - 0.8) * 7,
+          size: 3 + Math.random() * 4,
+          color,
+          life: 30 + Math.random() * 20
+        });
+      }
+    }
+
+    // ==========================================
+    // 4. INPUT HANDLING
+    // ==========================================
+    window.addEventListener('keydown', e => {
+      sfx.init();
+      keys[e.code] = true;
+      if (e.code === 'KeyR') resetGame();
+    });
+    window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+    function rectsOverlap(a, b) {
+      return a.x < b.x + b.w &&
+             a.x + a.w > b.x &&
+             a.y < b.y + b.h &&
+             a.y + a.h > b.y;
+    }
+
+    // ==========================================
+    // 5. UPDATE LOOP
+    // ==========================================
+    function update() {
+      if (gameState !== 'play') return;
+
+      // Horizontal Movement
+      if (keys['KeyA'] || keys['ArrowLeft']) {
+        chief.vx = -chief.speed;
+        chief.facing = -1;
+      } else if (keys['KeyD'] || keys['ArrowRight']) {
+        chief.vx = chief.speed;
+        chief.facing = 1;
+      } else {
+        chief.vx *= 0.78;
+      }
+
+      // Jump
+      if ((keys['KeyW'] || keys['ArrowUp'] || keys['Space']) && chief.onGround) {
+        chief.vy = chief.jumpPower;
+        chief.onGround = false;
+        sfx.playTone(320, 0.12, 'triangle', 0.15);
+      }
+
+      // Glock 18C with a Switch (Full-Auto Rapid Fire!)
+      if (chief.fireTimer > 0) chief.fireTimer--;
+      if ((keys['KeyJ'] || keys['KeyF']) && chief.hasGlock && chief.ammo > 0 && chief.fireTimer <= 0) {
+        chief.ammo--;
+        chief.fireTimer = 4; // Insane switch fire rate!
+        sfx.playGlockSwitch();
+
+        // Slight recoil & vertical spread like a real auto-switch
